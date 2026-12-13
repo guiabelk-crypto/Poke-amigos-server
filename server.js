@@ -5,7 +5,7 @@ const crypto = require('crypto');
 const rooms = {}; // sala -> Set de clientes
 const server = http.createServer((req, res) => {
     res.writeHead(200, {'Content-Type':'text/plain; charset=utf-8','Access-Control-Allow-Origin':'*'});
-    if (req.url === '/version') { res.end('192'); return; }
+    if (req.url === '/version') { res.end('193'); return; }
   res.end('Pokê Amigos servidor online! Salas ativas: ' + Object.keys(rooms).length);
 });
 server.on('upgrade', (req, socket) => {
