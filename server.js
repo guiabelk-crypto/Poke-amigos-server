@@ -1,4 +1,5 @@
 // Pokê Amigos - servidor multiplayer + contas (login/senha) + save na nuvem
+// + loja dos jogadores (mercado). Anúncios ficam em accounts.json.
 // Rodar: node server.js   (porta pela variável PORT ou 8080)
 // Contas ficam em accounts.json ao lado deste arquivo (ou em DATA_DIR, se definido).
 // ATENÇÃO: no Render grátis o disco é temporário — accounts.json some quando o
@@ -8,17 +9,18 @@ const http = require('http');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-
 const rooms = {}; // sala -> Set de clientes
-const GAME_VERSION = '232'; // atualizar junto com cada APK novo (depois de subir o APK no Drive)
+const GAME_VERSION = '243'; // atualizar junto com cada APK novo (depois de subir o APK no Drive)
 
 // ---------- contas / save na nuvem ----------
 const DATA_FILE = path.join(process.env.DATA_DIR || __dirname, 'accounts.json');
-let db = { users: {} }; // chave: username minúsculo -> {name, salt, hash, tokenHash, tokenExp, save, saveUpdatedAt, createdAt}
+let db = { users: {}, market: { listings: [], claims: [] } }; // chave: username minúsculo -> {name, salt, hash, tokenHash, tokenExp, save, saveUpdatedAt, createdAt}
 try {
   const raw = fs.readFileSync(DATA_FILE, 'utf8');
   const parsed = JSON.parse(raw);
   if (parsed && typeof parsed === 'object' && parsed.users) db = parsed;
+  if (!db.market || !Array.isArray(db.market.listings)) db.market = { listings: [], claims: [] };
+  if (!Array.isArray(db.market.claims)) db.market.claims = [];
 } catch (e) { /* primeira vez: começa vazio */ }
 
 let saveTimer = null;
@@ -88,6 +90,141 @@ function readBody(req, res, cb) {
   req.on('error', () => {});
 }
 
+
+// ---------- loja dos jogadores (mercado) ----------
+// O item/Pokémon NÃO sai da mochila do vendedor ao anunciar: ele fica
+// reservado no aparelho dele e só sai quando a venda/troca é confirmada
+// (claim). Se este servidor reiniciar e o anúncio sumir (Render grátis),
+// o item continua com o vendedor — nada se perde. Compras são atômicas:
+// um anúncio ativo só pode ser vendido uma vez; repetir a mesma compra
+// (mesmo purchaseId) devolve o mesmo resultado, sem cobrar de novo.
+function marketId() { return Date.now().toString(36) + crypto.randomBytes(6).toString('hex'); }
+function validPrice(v) { return Number.isInteger(v) && v >= 1 && v <= 10000000; }
+function validPayload(pl) {
+  if (!pl || typeof pl !== 'object') return false;
+  if (JSON.stringify(pl).length > 20000) return false;
+  if (pl.kind === 'item') {
+    return typeof pl.key === 'string' && /^[a-z]+:[a-z0-9_-]+$/i.test(pl.key)
+      && typeof pl.label === 'string' && pl.label.length >= 1 && pl.label.length <= 80
+      && Number.isInteger(pl.qty) && pl.qty >= 1 && pl.qty <= 99;
+  }
+  if (pl.kind === 'pokemon') {
+    const m = pl.mon;
+    return m && Number.isInteger(m.id) && m.id >= 1 && m.id <= 1025
+      && Number.isInteger(m.lv) && m.lv >= 1 && m.lv <= 100
+      && typeof pl.label === 'string' && pl.label.length <= 80;
+  }
+  return false;
+}
+function publicListing(l) {
+  return { id: l.id, seller: l.sellerName, price: l.price, payload: l.payload,
+    status: l.status, createdAt: l.createdAt,
+    offers: (l.offers || []).filter(o => o.status === 'pending').length };
+}
+function marketFor(user) {
+  const key = user.name.toLowerCase();
+  return {
+    ok: true,
+    listings: db.market.listings.filter(l => l.status === 'active').map(publicListing),
+    mine: db.market.listings.filter(l => l.seller === key).map(l => ({
+      id: l.id, price: l.price, payload: l.payload, status: l.status, createdAt: l.createdAt,
+      buyer: l.buyerName || null,
+      offers: (l.offers || []).map(o => ({ id: o.id, from: o.fromName, payload: o.payload, status: o.status }))
+    })),
+    myOffers: db.market.listings.flatMap(l => (l.offers || [])
+      .filter(o => o.from === key)
+      .map(o => ({ id: o.id, listingId: l.id, status: o.status, listingStatus: l.status }))),
+    claims: db.market.claims.filter(c => c.to === key),
+    history: db.market.listings.filter(l => l.status === 'sold' || l.status === 'traded')
+      .sort((a, b) => (b.soldAt || 0) - (a.soldAt || 0)).slice(0, 30)
+      .map(l => ({ id: l.id, seller: l.sellerName, buyer: l.buyerName || null,
+        price: l.price, payload: l.payload, status: l.status, soldAt: l.soldAt || null }))
+  };
+}
+function addClaim(to, claim) {
+  claim.id = marketId(); claim.to = to; claim.at = Date.now();
+  db.market.claims.push(claim);
+  return claim;
+}
+function handleMarket(url, body, res) {
+  const user = userByToken(body.token);
+  if (!user) return sendJson(res, 401, { ok: false, error: 'Pra usar a loja dos jogadores precisa entrar na conta (☁️ Entrar / Criar conta).' });
+  const key = user.name.toLowerCase();
+  if (url === '/market/list') return sendJson(res, 200, marketFor(user));
+  if (url === '/market/create') {
+    if (!validPrice(body.price)) return sendJson(res, 400, { ok: false, error: 'Preço inválido (1 a 10.000.000 moedas).' });
+    if (!validPayload(body.payload)) return sendJson(res, 400, { ok: false, error: 'Item/Pokémon inválido pra anunciar.' });
+    const clientId = String(body.clientId || '').slice(0, 60);
+    if (clientId) {
+      const dup = db.market.listings.find(l => l.seller === key && l.clientId === clientId);
+      if (dup) return sendJson(res, 200, { ok: true, id: dup.id, listing: publicListing(dup) });
+    }
+    const active = db.market.listings.filter(l => l.seller === key && l.status === 'active').length;
+    if (active >= 20) return sendJson(res, 400, { ok: false, error: 'Máximo de 20 anúncios ativos por jogador.' });
+    const l = { id: marketId(), clientId: clientId, seller: key, sellerName: user.name,
+      price: body.price, payload: body.payload, status: 'active', offers: [], createdAt: Date.now() };
+    db.market.listings.push(l); persist();
+    return sendJson(res, 200, { ok: true, id: l.id, listing: publicListing(l) });
+  }
+  const listing = db.market.listings.find(l => l.id === String(body.id || body.listingId || ''));
+  if (url === '/market/cancel') {
+    if (!listing || listing.seller !== key) return sendJson(res, 404, { ok: false, error: 'Anúncio não encontrado.' });
+    if (listing.status !== 'active') return sendJson(res, 409, { ok: false, error: 'Esse anúncio já foi vendido/trocado.' });
+    listing.status = 'cancelled';
+    (listing.offers || []).forEach(o => { if (o.status === 'pending') o.status = 'rejected'; });
+    persist();
+    return sendJson(res, 200, { ok: true });
+  }
+  if (url === '/market/buy') {
+    if (!listing) return sendJson(res, 404, { ok: false, error: 'Anúncio não existe mais (servidor pode ter reiniciado).' });
+    if (listing.seller === key) return sendJson(res, 400, { ok: false, error: 'Não dá pra comprar teu próprio anúncio.' });
+    const purchaseId = String(body.purchaseId || '').slice(0, 60);
+    if (listing.status === 'sold' && listing.buyer === key && purchaseId && listing.purchaseId === purchaseId) {
+      return sendJson(res, 200, { ok: true, already: true, payload: listing.payload, price: listing.price });
+    }
+    if (listing.status !== 'active') return sendJson(res, 409, { ok: false, error: 'Outro jogador já comprou esse anúncio.' });
+    listing.status = 'sold'; listing.buyer = key; listing.buyerName = user.name;
+    listing.purchaseId = purchaseId; listing.soldAt = Date.now();
+    (listing.offers || []).forEach(o => { if (o.status === 'pending') o.status = 'rejected'; });
+    addClaim(listing.seller, { type: 'sale', listingId: listing.id, price: listing.price, buyer: user.name, payload: listing.payload });
+    persist();
+    return sendJson(res, 200, { ok: true, payload: listing.payload, price: listing.price });
+  }
+  if (url === '/market/offer') {
+    if (!listing || listing.status !== 'active') return sendJson(res, 409, { ok: false, error: 'Esse anúncio não tá mais ativo.' });
+    if (listing.seller === key) return sendJson(res, 400, { ok: false, error: 'Não dá pra propor troca no teu próprio anúncio.' });
+    if (!validPayload(body.payload)) return sendJson(res, 400, { ok: false, error: 'Proposta inválida.' });
+    const offerId = String(body.offerId || '').slice(0, 60) || marketId();
+    const dup = (listing.offers || []).find(o => o.id === offerId && o.from === key);
+    if (dup) return sendJson(res, 200, { ok: true, offerId: dup.id, status: dup.status });
+    listing.offers = listing.offers || [];
+    listing.offers.push({ id: offerId, from: key, fromName: user.name, payload: body.payload, status: 'pending', at: Date.now() });
+    persist();
+    return sendJson(res, 200, { ok: true, offerId: offerId, status: 'pending' });
+  }
+  if (url === '/market/offer-decide') {
+    if (!listing || listing.seller !== key) return sendJson(res, 404, { ok: false, error: 'Anúncio não encontrado.' });
+    const offer = (listing.offers || []).find(o => o.id === String(body.offerId || ''));
+    if (!offer || offer.status !== 'pending') return sendJson(res, 409, { ok: false, error: 'Proposta não tá mais pendente.' });
+    if (!body.accept) { offer.status = 'rejected'; persist(); return sendJson(res, 200, { ok: true, status: 'rejected' }); }
+    if (listing.status !== 'active') return sendJson(res, 409, { ok: false, error: 'Anúncio já vendido/trocado.' });
+    listing.status = 'traded'; listing.buyer = offer.from; listing.buyerName = offer.fromName; listing.soldAt = Date.now();
+    offer.status = 'accepted';
+    (listing.offers || []).forEach(o => { if (o !== offer && o.status === 'pending') o.status = 'rejected'; });
+    addClaim(listing.seller, { type: 'trade-seller', listingId: listing.id, receive: offer.payload, payload: listing.payload, buyer: offer.fromName });
+    addClaim(offer.from, { type: 'trade-buyer', listingId: listing.id, offerId: offer.id, receive: listing.payload, offer: offer.payload, seller: user.name });
+    persist();
+    return sendJson(res, 200, { ok: true, status: 'accepted' });
+  }
+  if (url === '/market/claim-ack') {
+    const before = db.market.claims.length;
+    db.market.claims = db.market.claims.filter(c => !(c.id === String(body.claimId || '') && c.to === key));
+    if (db.market.claims.length !== before) persist();
+    return sendJson(res, 200, { ok: true });
+  }
+  return sendJson(res, 404, { ok: false, error: 'Rota de mercado desconhecida.' });
+}
+
 const server = http.createServer((req, res) => {
   const url = (req.url || '/').split('?')[0];
   if (req.method === 'OPTIONS') {
@@ -154,6 +291,10 @@ const server = http.createServer((req, res) => {
       if (!user) return sendJson(res, 401, { ok: false, error: 'Login expirado. Entra de novo.' });
       sendJson(res, 200, { ok: true, username: user.name, save: user.save, saveUpdatedAt: user.saveUpdatedAt || 0 });
     });
+    return;
+  }
+  if (req.method === 'POST' && url.indexOf('/market/') === 0) {
+    readBody(req, res, body => handleMarket(url, body, res));
     return;
   }
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Access-Control-Allow-Origin': '*' });
