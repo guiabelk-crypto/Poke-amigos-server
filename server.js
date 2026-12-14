@@ -10,7 +10,7 @@ const fs = require('fs');
 const path = require('path');
 
 const rooms = {}; // sala -> Set de clientes
-const GAME_VERSION = '223'; // atualizar junto com cada APK novo (depois de subir o APK no Drive)
+const GAME_VERSION = '227'; // atualizar junto com cada APK novo (depois de subir o APK no Drive)
 
 // ---------- contas / save na nuvem ----------
 const DATA_FILE = path.join(process.env.DATA_DIR || __dirname, 'accounts.json');
