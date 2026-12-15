@@ -10,7 +10,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const rooms = {}; // sala -> Set de clientes
-const GAME_VERSION = '247'; // atualizar junto com cada APK novo (depois de subir o APK no Drive)
+const GAME_VERSION = '249'; // atualizar junto com cada APK novo (depois de subir o APK no Drive)
 
 // ---------- contas / save na nuvem ----------
 const DATA_FILE = path.join(process.env.DATA_DIR || __dirname, 'accounts.json');
@@ -265,8 +265,13 @@ const server = http.createServer((req, res) => {
       const name = String(body.username || '').trim();
       const password = String(body.password || '');
       const user = db.users[name.toLowerCase()];
-      if (!user || !checkPassword(password, user)) {
-        return sendJson(res, 401, { ok: false, error: 'Usuário ou senha errados.' });
+      if (!user) {
+        // Render gratis apaga accounts.json a cada reinicio/republicacao:
+        // conta sumida NAO e senha errada. Cliente recria sozinho (v249).
+        return sendJson(res, 404, { ok: false, code: 'no_account', error: 'Essa conta não tá mais no servidor (ele reiniciou e apagou as contas). Não foi tua senha.' });
+      }
+      if (!checkPassword(password, user)) {
+        return sendJson(res, 401, { ok: false, code: 'bad_password', error: 'Senha errada pra esse usuário.' });
       }
       const token = newToken(user);
       sendJson(res, 200, { ok: true, username: user.name, token: token, save: user.save, saveUpdatedAt: user.saveUpdatedAt || 0 });
