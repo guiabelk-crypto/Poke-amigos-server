@@ -10,7 +10,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const rooms = {}; // sala -> Set de clientes
-const GAME_VERSION = '276'; // atualizar junto com cada APK novo (depois de subir o APK no Drive)
+const GAME_VERSION = '279'; // atualizar junto com cada APK novo (depois de subir o APK no Drive)
 
 // ---------- contas / save na nuvem ----------
 const DATA_FILE = path.join(process.env.DATA_DIR || __dirname, 'accounts.json');
@@ -68,7 +68,7 @@ function saveScore(save) {
       const d = JSON.parse(save.profiles[k]);
       [].concat(d.team || [], d.pc || []).forEach(m => { score += (m.lv || 1) * 3 + (m.shiny ? 25 : 0) + (m.alpha ? 15 : 0); });
       score += Object.keys(d.caught || {}).length * 20 + Object.keys(d.seen || {}).length * 2;
-      score += (d.badges || 0) * 200 + (d.trainerWins || 0) * 30 + Math.min(500, (d.coins || 0) / 20);
+      score += Math.max(d.badges || 0, Object.keys(d.gyms || {}).length) * 200 + (d.trainerWins || 0) * 30 + Math.min(500, (d.coins || 0) / 20);
       if (d.starterChosen) score += 50;
     } catch (e) {}
   }
