@@ -375,4 +375,42 @@ server.on('upgrade', (req, socket) => {
       const masked = b1 & 0x80;
       if (masked) off += 4;
       if (client.buf.length < off + len) return;
-      let payload = client.buf.slice(off, off + le
+      let payload = client.buf.slice(off, off + len);
+      if (masked) {
+        const mask = client.buf.slice(off - 4, off);
+        payload = Buffer.from(payload.map((v, i) => v ^ mask[i % 4]));
+      }
+      client.buf = client.buf.slice(off + len);
+      if ((b0 & 0x0f) === 8) { socket.end(); return; }
+      if ((b0 & 0x0f) !== 1) continue;
+      let msg; try { msg = JSON.parse(payload.toString()); } catch (e) { continue; }
+      if (msg.type === 'join') {
+        client.room = String(msg.room || 'sala1').slice(0, 20);
+        rooms[client.room] = rooms[client.room] || new Set();
+        rooms[client.room].add(client);
+        send(client, { type: 'welcome', id: client.id, room: client.room, players: rooms[client.room].size });
+      } else if (client.room) {
+        msg.from = client.id;
+        rooms[client.room].forEach(c => { if (c !== client) send(c, msg); });
+      }
+    }
+  });
+  const leave = () => {
+    if (client.room && rooms[client.room]) {
+      rooms[client.room].delete(client);
+      rooms[client.room].forEach(c => send(c, { type: 'leave', from: client.id }));
+      if (!rooms[client.room].size) delete rooms[client.room];
+    }
+  };
+  socket.on('close', leave); socket.on('error', leave);
+});
+function send(client, obj) {
+  const data = Buffer.from(JSON.stringify(obj));
+  let head;
+  if (data.length < 126) head = Buffer.from([0x81, data.length]);
+  else if (data.length < 65536) { head = Buffer.alloc(4); head[0] = 0x81; head[1] = 126; head.writeUInt16BE(data.length, 2); }
+  else { head = Buffer.alloc(10); head[0] = 0x81; head[1] = 127; head.writeBigUInt64BE(BigInt(data.length), 2); }
+  try { client.socket.write(Buffer.concat([head, data])); } catch (e) {}
+}
+const PORT = process.env.PORT || 8080;
+server.listen(PORT, () => console.log('Pokê Amigos servidor na porta ' + PORT));
