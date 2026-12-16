@@ -10,7 +10,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const rooms = {}; // sala -> Set de clientes
-const GAME_VERSION = '275'; // atualizar junto com cada APK novo (depois de subir o APK no Drive)
+const GAME_VERSION = '276'; // atualizar junto com cada APK novo (depois de subir o APK no Drive)
 
 // ---------- contas / save na nuvem ----------
 const DATA_FILE = path.join(process.env.DATA_DIR || __dirname, 'accounts.json');
@@ -75,6 +75,21 @@ function saveScore(save) {
   return Math.round(score);
 }
 
+// v276: hash do progresso sem posicao (pos262). Mesmo progresso nos dois
+// aparelhos nunca gera 409 nem faz o outro puxar/recarregar em loop.
+function stable276(v){
+  if(Array.isArray(v))return '['+v.map(stable276).join(',')+']';
+  if(v&&typeof v==='object')return '{'+Object.keys(v).sort().map(k=>JSON.stringify(k)+':'+stable276(v[k])).join(',')+'}';
+  return JSON.stringify(v);
+}
+function progressHash276(save){
+  if(!save||!save.profiles)return '';
+  const parts=[1,2,3].map(i=>{
+    const raw=save.profiles['pokeProfile'+i];if(!raw)return '';
+    try{const d=JSON.parse(raw);delete d.pos262;delete d.playerName;delete d.appearance;delete d.gender;return stable276(d);}catch(e){return String(raw);}
+  });
+  return crypto.createHash('sha256').update(parts.join('|')).digest('hex');
+}
 function hashPassword(password, salt) {
   return crypto.scryptSync(String(password), salt, 64).toString('hex');
 }
@@ -295,7 +310,7 @@ const server = http.createServer((req, res) => {
       };
       db.users[key] = user;
       const token = newToken(user);
-      sendJson(res, 200, { ok: true, username: user.name, token: token, save: null, saveUpdatedAt: 0 });
+      sendJson(res, 200, { ok: true, username: user.name, token: token, save: null, saveUpdatedAt: 0, saveRev: 0 });
     });
     return;
   }
@@ -313,7 +328,7 @@ const server = http.createServer((req, res) => {
         return sendJson(res, 401, { ok: false, code: 'bad_password', error: 'Senha errada pra esse usuário.' });
       }
       const token = newToken(user);
-      sendJson(res, 200, { ok: true, username: user.name, token: token, save: user.save, saveUpdatedAt: user.saveUpdatedAt || 0 });
+      sendJson(res, 200, { ok: true, username: user.name, token: token, save: user.save, saveUpdatedAt: user.saveUpdatedAt || 0, saveRev: user.saveRev || 0 });
     });
     return;
   }
@@ -326,18 +341,20 @@ const server = http.createServer((req, res) => {
       // Devolve 409 com o save da nuvem pro aparelho puxar ele.
       if (user.save && !body.force) {
         const base = Number(body.baseSaveUpdatedAt || 0);
+        const sameProgress = progressHash276(body.save) === progressHash276(user.save);
         const staleBase = base && base < (user.saveUpdatedAt || 0);
         const muchWeaker = saveScore(body.save) + 120 < saveScore(user.save);
-        if (staleBase || muchWeaker) {
+        if (!sameProgress && (staleBase || muchWeaker)) {
           return sendJson(res, 409, { ok: false, code: 'cloud_newer',
-            error: 'A nuvem tem um save mais novo/forte. Puxando ele pra este aparelho.',
-            save: user.save, saveUpdatedAt: user.saveUpdatedAt || 0 });
+            error: 'A nuvem tem um save mais novo/forte. Mesclando por personagem.',
+            save: user.save, saveUpdatedAt: user.saveUpdatedAt || 0, saveRev: user.saveRev || 0 });
         }
       }
       user.save = body.save;
       user.saveUpdatedAt = Date.now();
+      user.saveRev = (user.saveRev || 0) + 1;
       persist();
-      sendJson(res, 200, { ok: true, saveUpdatedAt: user.saveUpdatedAt });
+      sendJson(res, 200, { ok: true, saveUpdatedAt: user.saveUpdatedAt, saveRev: user.saveRev });
     });
     return;
   }
@@ -345,7 +362,7 @@ const server = http.createServer((req, res) => {
     readBody(req, res, body => {
       const user = userByToken(body.token);
       if (!user) return sendJson(res, 401, { ok: false, error: 'Login expirado. Entra de novo.' });
-      sendJson(res, 200, { ok: true, username: user.name, save: user.save, saveUpdatedAt: user.saveUpdatedAt || 0 });
+      sendJson(res, 200, { ok: true, username: user.name, save: user.save, saveUpdatedAt: user.saveUpdatedAt || 0, saveRev: user.saveRev || 0 });
     });
     return;
   }
