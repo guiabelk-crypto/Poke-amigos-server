@@ -2,15 +2,15 @@
 // + loja dos jogadores (mercado). Anúncios ficam em accounts.json.
 // Rodar: node server.js   (porta pela variável PORT ou 8080)
 // Contas ficam em accounts.json ao lado deste arquivo (ou em DATA_DIR, se definido).
-// ATENÇÃO: no Render grátis o disco é temporário — accounts.json some quando o
-// serviço reinicia/republica. Pra save permanente de verdade precisa disco
-// persistente (pago) ou banco externo.
+// ATENÇÃO: Render grátis apaga accounts.json ao reiniciar. v264: permanente
+// opcional via Supabase grátis (tabela poke_state + SUPABASE_URL/KEY no Render).
+// Sem isso, a conta recria sozinha e o save mais forte vence, nunca o fraco.
 const http = require('http');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const rooms = {}; // sala -> Set de clientes
-const GAME_VERSION = '262'; // atualizar junto com cada APK novo (depois de subir o APK no Drive)
+const GAME_VERSION = '266'; // atualizar junto com cada APK novo (depois de subir o APK no Drive)
 
 // ---------- contas / save na nuvem ----------
 const DATA_FILE = path.join(process.env.DATA_DIR || __dirname, 'accounts.json');
@@ -23,6 +23,8 @@ try {
   if (!Array.isArray(db.market.claims)) db.market.claims = [];
 } catch (e) { /* primeira vez: começa vazio */ }
 
+const SUPA_URL = (process.env.SUPABASE_URL || '').replace(/\/$/, '');
+const SUPA_KEY = process.env.SUPABASE_SERVICE_KEY || '';
 let saveTimer = null;
 function persist() {
   if (saveTimer) return;
@@ -33,7 +35,44 @@ function persist() {
       fs.writeFileSync(tmp, JSON.stringify(db));
       fs.renameSync(tmp, DATA_FILE);
     } catch (e) { console.error('Erro salvando accounts.json:', e.message); }
+    if (SUPA_URL && SUPA_KEY && typeof fetch === 'function') {
+      fetch(SUPA_URL + '/rest/v1/poke_state', {
+        method: 'POST',
+        headers: { 'apikey': SUPA_KEY, 'Authorization': 'Bearer ' + SUPA_KEY,
+          'Content-Type': 'application/json', 'Prefer': 'resolution=merge-duplicates' },
+        body: JSON.stringify({ id: 'main', data: db })
+      }).catch(e => console.error('Erro Supabase:', e.message));
+    }
   }, 200);
+}
+// v264: carrega do Supabase ao ligar (se configurado), antes de aceitar saves
+let dbReady = !(SUPA_URL && SUPA_KEY);
+if (!dbReady && typeof fetch === 'function') {
+  fetch(SUPA_URL + '/rest/v1/poke_state?id=eq.main&select=data', {
+    headers: { 'apikey': SUPA_KEY, 'Authorization': 'Bearer ' + SUPA_KEY }
+  }).then(r => r.json()).then(rows => {
+    if (Array.isArray(rows) && rows[0] && rows[0].data && rows[0].data.users) {
+      db = rows[0].data;
+      if (!db.market || !Array.isArray(db.market.listings)) db.market = { listings: [], claims: [] };
+      console.log('Contas carregadas do Supabase (permanente).');
+    }
+    dbReady = true;
+  }).catch(e => { console.error('Erro carregando Supabase:', e.message); dbReady = true; });
+} else dbReady = true;
+function saveScore(save) {
+  let score = 0;
+  if (!save || !save.profiles) return 0;
+  if (save.meta && typeof save.meta.score === 'number') return save.meta.score;
+  for (const k of Object.keys(save.profiles)) {
+    try {
+      const d = JSON.parse(save.profiles[k]);
+      [].concat(d.team || [], d.pc || []).forEach(m => { score += (m.lv || 1) * 3 + (m.shiny ? 25 : 0) + (m.alpha ? 15 : 0); });
+      score += Object.keys(d.caught || {}).length * 20 + Object.keys(d.seen || {}).length * 2;
+      score += (d.badges || 0) * 200 + (d.trainerWins || 0) * 30 + Math.min(500, (d.coins || 0) / 20);
+      if (d.starterChosen) score += 50;
+    } catch (e) {}
+  }
+  return Math.round(score);
 }
 
 function hashPassword(password, salt) {
@@ -283,6 +322,18 @@ const server = http.createServer((req, res) => {
       const user = userByToken(body.token);
       if (!user) return sendJson(res, 401, { ok: false, error: 'Login expirado. Entra de novo.' });
       if (!body.save || typeof body.save !== 'object') return sendJson(res, 400, { ok: false, error: 'Save inválido.' });
+      // v264: aparelho com save fraco/velho NUNCA sobrescreve o forte/novo.
+      // Devolve 409 com o save da nuvem pro aparelho puxar ele.
+      if (user.save && !body.force) {
+        const base = Number(body.baseSaveUpdatedAt || 0);
+        const staleBase = base && base < (user.saveUpdatedAt || 0);
+        const muchWeaker = saveScore(body.save) + 120 < saveScore(user.save);
+        if (staleBase || muchWeaker) {
+          return sendJson(res, 409, { ok: false, code: 'cloud_newer',
+            error: 'A nuvem tem um save mais novo/forte. Puxando ele pra este aparelho.',
+            save: user.save, saveUpdatedAt: user.saveUpdatedAt || 0 });
+        }
+      }
       user.save = body.save;
       user.saveUpdatedAt = Date.now();
       persist();
@@ -324,42 +375,4 @@ server.on('upgrade', (req, socket) => {
       const masked = b1 & 0x80;
       if (masked) off += 4;
       if (client.buf.length < off + len) return;
-      let payload = client.buf.slice(off, off + len);
-      if (masked) {
-        const mask = client.buf.slice(off - 4, off);
-        payload = Buffer.from(payload.map((v, i) => v ^ mask[i % 4]));
-      }
-      client.buf = client.buf.slice(off + len);
-      if ((b0 & 0x0f) === 8) { socket.end(); return; }
-      if ((b0 & 0x0f) !== 1) continue;
-      let msg; try { msg = JSON.parse(payload.toString()); } catch (e) { continue; }
-      if (msg.type === 'join') {
-        client.room = String(msg.room || 'sala1').slice(0, 20);
-        rooms[client.room] = rooms[client.room] || new Set();
-        rooms[client.room].add(client);
-        send(client, { type: 'welcome', id: client.id, room: client.room, players: rooms[client.room].size });
-      } else if (client.room) {
-        msg.from = client.id;
-        rooms[client.room].forEach(c => { if (c !== client) send(c, msg); });
-      }
-    }
-  });
-  const leave = () => {
-    if (client.room && rooms[client.room]) {
-      rooms[client.room].delete(client);
-      rooms[client.room].forEach(c => send(c, { type: 'leave', from: client.id }));
-      if (!rooms[client.room].size) delete rooms[client.room];
-    }
-  };
-  socket.on('close', leave); socket.on('error', leave);
-});
-function send(client, obj) {
-  const data = Buffer.from(JSON.stringify(obj));
-  let head;
-  if (data.length < 126) head = Buffer.from([0x81, data.length]);
-  else if (data.length < 65536) { head = Buffer.alloc(4); head[0] = 0x81; head[1] = 126; head.writeUInt16BE(data.length, 2); }
-  else { head = Buffer.alloc(10); head[0] = 0x81; head[1] = 127; head.writeBigUInt64BE(BigInt(data.length), 2); }
-  try { client.socket.write(Buffer.concat([head, data])); } catch (e) {}
-}
-const PORT = process.env.PORT || 8080;
-server.listen(PORT, () => console.log('Pokê Amigos servidor na porta ' + PORT));
+      let payload = client.buf.slice(off, off + le
