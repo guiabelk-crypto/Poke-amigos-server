@@ -10,17 +10,18 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const rooms = {}; // sala -> Set de clientes
-const GAME_VERSION = '279'; // atualizar junto com cada APK novo (depois de subir o APK no Drive)
+const GAME_VERSION = '288'; // atualizar junto com cada APK novo (depois de subir o APK no Drive)
 
 // ---------- contas / save na nuvem ----------
 const DATA_FILE = path.join(process.env.DATA_DIR || __dirname, 'accounts.json');
-let db = { users: {}, market: { listings: [], claims: [] } }; // chave: username minúsculo -> {name, salt, hash, tokenHash, tokenExp, save, saveUpdatedAt, createdAt}
+let db = { users: {}, invites: {}, market: { listings: [], claims: [] } }; // v280: invites por hash do codigo // chave: username minúsculo -> {name, salt, hash, tokenHash, tokenExp, save, saveUpdatedAt, createdAt}
 try {
   const raw = fs.readFileSync(DATA_FILE, 'utf8');
   const parsed = JSON.parse(raw);
   if (parsed && typeof parsed === 'object' && parsed.users) db = parsed;
   if (!db.market || !Array.isArray(db.market.listings)) db.market = { listings: [], claims: [] };
   if (!Array.isArray(db.market.claims)) db.market.claims = [];
+  if (!db.invites || typeof db.invites !== 'object') db.invites = {};
 } catch (e) { /* primeira vez: começa vazio */ }
 
 const SUPA_URL = (process.env.SUPABASE_URL || '').replace(/\/$/, '');
@@ -54,6 +55,7 @@ if (!dbReady && typeof fetch === 'function') {
     if (Array.isArray(rows) && rows[0] && rows[0].data && rows[0].data.users) {
       db = rows[0].data;
       if (!db.market || !Array.isArray(db.market.listings)) db.market = { listings: [], claims: [] };
+      if (!db.invites || typeof db.invites !== 'object') db.invites = {};
       console.log('Contas carregadas do Supabase (permanente).');
     }
     dbReady = true;
@@ -117,6 +119,101 @@ function userByToken(token) {
 }
 function validUsername(name) {
   return typeof name === 'string' && /^[A-Za-z0-9_.-]{3,20}$/.test(name.trim());
+}
+
+// ---------- v280: convite unico por pessoa (sem vazar) ----------
+// Criar conta nova SO com codigo de convite gerado pelo Gui, travado no
+// nome da pessoa e de uso unico: vazou o APK/codigo, nao cria conta com
+// outro nome nem reaproveita. Conta que ja existe entra normal (login).
+// O Gui (ADMIN_USERS, padrao "gui") gera/revoga convites e recria a propria
+// conta sem convite se o Render apagar tudo (bootstrap do dono).
+// INVITE_SECRET no Render (frase longa so do Gui): codigo assinado amarrado
+// ao nome, entao mesmo se o servidor apagar as contas, o aparelho da pessoa
+// recria a MESMA conta com o mesmo codigo+nome guardados nele. Sem essa
+// variavel o convite vale ate o servidor reiniciar/apagar.
+const ADMIN_USERS = String(process.env.ADMIN_USERS || 'gui').split(',').map(x => x.trim().toLowerCase()).filter(Boolean);
+const INVITE_SECRET = process.env.INVITE_SECRET || '';
+function isAdminName(name) { return ADMIN_USERS.includes(String(name || '').trim().toLowerCase()); }
+function isAdminUser(user) { return !!user && isAdminName(user.name); }
+const INVITE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+function inviteNorm(code) { return String(code || '').toUpperCase().replace(/[^A-Z0-9]/g, ''); }
+function inviteHash(code) { return crypto.createHash('sha256').update(inviteNorm(code)).digest('hex'); }
+function inviteCheck(key, payload) {
+  const mac = crypto.createHmac('sha256', INVITE_SECRET).update('invite:' + key + ':' + payload).digest();
+  let out = '';
+  for (let i = 0; i < 4; i++) out += INVITE_ALPHABET[mac[i] % INVITE_ALPHABET.length];
+  return out;
+}
+function inviteSignedOk(code, key) {
+  const norm = inviteNorm(code);
+  if (!INVITE_SECRET || norm.length !== 12) return false;
+  return inviteCheck(key, norm.slice(0, 8)) === norm.slice(8);
+}
+function makeInviteCode(key) {
+  let payload = '';
+  const bytes = crypto.randomBytes(12);
+  for (let i = 0; i < 8; i++) payload += INVITE_ALPHABET[bytes[i] % INVITE_ALPHABET.length];
+  let tail = '';
+  if (INVITE_SECRET) tail = inviteCheck(key, payload);
+  else for (let i = 8; i < 12; i++) tail += INVITE_ALPHABET[bytes[i] % INVITE_ALPHABET.length];
+  const norm = payload + tail;
+  return norm.slice(0, 4) + '-' + norm.slice(4, 8) + '-' + norm.slice(8, 12);
+}
+// Devolve {ok} ou {error}: valida convite pro nome exato, sem consumir.
+function checkInvite(name, code) {
+  const key = name.toLowerCase();
+  if (isAdminName(name)) return { ok: true, admin: true };
+  const norm = inviteNorm(code);
+  if (!norm) return { error: 'Pra criar conta precisa do código de convite do Gui. Pede um pra ele: cada código é de uma pessoa só e já vem com teu nome travado.' };
+  const rec = db.invites[inviteHash(norm)];
+  if (rec) {
+    if (rec.revoked) return { error: 'Esse convite foi cancelado pelo Gui. Pede um novo pra ele.' };
+    if (rec.key !== key) return { error: 'Esse convite é pra outra pessoa (o nome tá travado nele). Não dá pra usar com outro nome.' };
+    if (rec.usedBy && rec.usedBy !== key) return { error: 'Esse convite já foi usado. Cada código vale uma vez só — pede um novo pro Gui.' };
+    return { ok: true, rec: rec };
+  }
+  // Servidor apagou tudo (Render) mas codigo assinado continua amarrado ao nome.
+  if (inviteSignedOk(norm, key)) return { ok: true, signed: true };
+  return { error: 'Código de convite inválido ou já usado. Confere o código e o nome de usuário exatamente como o Gui te passou.' };
+}
+function consumeInvite(name, code, check) {
+  const key = name.toLowerCase();
+  if (!check || check.admin) return;
+  const hash = inviteHash(code);
+  const rec = check.rec || { username: name, key: key, createdBy: 'gui', createdAt: Date.now() };
+  if (!rec.username) rec.username = name; rec.key = key; rec.usedBy = key; // mantem nome exato do convite rec.usedAt = Date.now(); rec.revoked = false;
+  db.invites[hash] = rec;
+}
+function handleInvite(url, body, res) {
+  const user = userByToken(body.token);
+  if (!user) return sendJson(res, 401, { ok: false, error: 'Login expirado. Entra de novo.' });
+  if (!isAdminUser(user)) return sendJson(res, 403, { ok: false, error: 'Só o Gui gera convite.' });
+  if (url === '/invite/list') {
+    const list = Object.values(db.invites).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+      .map(r => ({ username: r.username, status: r.revoked ? 'revogado' : (r.usedBy ? 'usado' : 'pendente'),
+        createdAt: r.createdAt || null, usedAt: r.usedAt || null }));
+    return sendJson(res, 200, { ok: true, invites: list, signed: !!INVITE_SECRET });
+  }
+  const name = String(body.username || '').trim();
+  if (!validUsername(name)) return sendJson(res, 400, { ok: false, error: 'Nome de usuário: 3 a 20 letras/números, sem espaço.' });
+  const key = name.toLowerCase();
+  if (url === '/invite/revoke') {
+    let n = 0;
+    Object.values(db.invites).forEach(r => { if (r.key === key && !r.usedBy && !r.revoked) { r.revoked = true; n++; } });
+    persist();
+    return sendJson(res, 200, { ok: true, revoked: n });
+  }
+  if (url === '/invite/create') {
+    if (isAdminName(name)) return sendJson(res, 400, { ok: false, error: 'Esse é teu nome, Gui — tu não precisa de convite.' });
+    if (db.users[key]) return sendJson(res, 409, { ok: false, error: name + ' já tem conta. Não precisa de convite, é só entrar com a senha.' });
+    // Um convite ativo por pessoa: gerar de novo cancela o pendente anterior.
+    Object.values(db.invites).forEach(r => { if (r.key === key && !r.usedBy) r.revoked = true; });
+    const code = makeInviteCode(key);
+    db.invites[inviteHash(code)] = { username: name, key: key, createdBy: user.name, createdAt: Date.now(), usedBy: null, usedAt: null, revoked: false };
+    persist();
+    return sendJson(res, 200, { ok: true, username: name, code: code, signed: !!INVITE_SECRET });
+  }
+  return sendJson(res, 404, { ok: false, error: 'Rota de convite desconhecida.' });
 }
 
 function sendJson(res, code, obj) {
@@ -302,15 +399,18 @@ const server = http.createServer((req, res) => {
       if (!validUsername(name)) return sendJson(res, 400, { ok: false, error: 'Nome de usuário: 3 a 20 letras/números, sem espaço.' });
       if (password.length < 4) return sendJson(res, 400, { ok: false, error: 'Senha precisa de pelo menos 4 caracteres.' });
       const key = name.toLowerCase();
-      if (db.users[key]) return sendJson(res, 409, { ok: false, error: 'Esse nome já tá em uso, escolhe outro.' });
+      if (db.users[key]) return sendJson(res, 409, { ok: false, error: 'Esse nome já tá em uso. Se a conta é tua, usa Entrar com tua senha.' });
+      const inviteCheck280 = checkInvite(name, body.inviteCode);
+      if (!inviteCheck280.ok) return sendJson(res, 403, { ok: false, code: 'invite_required', error: inviteCheck280.error });
       const salt = crypto.randomBytes(16).toString('hex');
       const user = {
         name: name, salt: salt, hash: hashPassword(password, salt),
         tokens: [], save: null, saveUpdatedAt: 0, createdAt: Date.now()
       };
       db.users[key] = user;
+      consumeInvite(name, body.inviteCode, inviteCheck280);
       const token = newToken(user);
-      sendJson(res, 200, { ok: true, username: user.name, token: token, save: null, saveUpdatedAt: 0, saveRev: 0 });
+      sendJson(res, 200, { ok: true, username: user.name, token: token, save: null, saveUpdatedAt: 0, saveRev: 0, isAdmin: isAdminUser(user) });
     });
     return;
   }
@@ -328,7 +428,7 @@ const server = http.createServer((req, res) => {
         return sendJson(res, 401, { ok: false, code: 'bad_password', error: 'Senha errada pra esse usuário.' });
       }
       const token = newToken(user);
-      sendJson(res, 200, { ok: true, username: user.name, token: token, save: user.save, saveUpdatedAt: user.saveUpdatedAt || 0, saveRev: user.saveRev || 0 });
+      sendJson(res, 200, { ok: true, username: user.name, token: token, save: user.save, saveUpdatedAt: user.saveUpdatedAt || 0, saveRev: user.saveRev || 0, isAdmin: isAdminUser(user) });
     });
     return;
   }
@@ -362,8 +462,12 @@ const server = http.createServer((req, res) => {
     readBody(req, res, body => {
       const user = userByToken(body.token);
       if (!user) return sendJson(res, 401, { ok: false, error: 'Login expirado. Entra de novo.' });
-      sendJson(res, 200, { ok: true, username: user.name, save: user.save, saveUpdatedAt: user.saveUpdatedAt || 0, saveRev: user.saveRev || 0 });
+      sendJson(res, 200, { ok: true, username: user.name, save: user.save, saveUpdatedAt: user.saveUpdatedAt || 0, saveRev: user.saveRev || 0, isAdmin: isAdminUser(user) });
     });
+    return;
+  }
+  if (req.method === 'POST' && url.indexOf('/invite/') === 0) {
+    readBody(req, res, body => handleInvite(url, body, res));
     return;
   }
   if (req.method === 'POST' && url.indexOf('/market/') === 0) {
@@ -402,6 +506,11 @@ server.on('upgrade', (req, socket) => {
       if ((b0 & 0x0f) !== 1) continue;
       let msg; try { msg = JSON.parse(payload.toString()); } catch (e) { continue; }
       if (msg.type === 'join') {
+        // v280: online so com conta (convite). APK vazado sem conta nao entra
+        // na sala dos primos; cliente restaura a sessao e reconecta sozinho.
+        const joinUser = userByToken(msg.token);
+        if (!joinUser) { send(client, { type: 'auth_error', error: 'Online só com conta. Entra na conta ou pede um convite pro Gui.' }); continue; }
+        client.user = joinUser.name;
         client.room = String(msg.room || 'sala1').slice(0, 20);
         rooms[client.room] = rooms[client.room] || new Set();
         rooms[client.room].add(client);
