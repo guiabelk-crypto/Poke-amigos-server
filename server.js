@@ -10,7 +10,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const rooms = {}; // sala -> Set de clientes
-const GAME_VERSION = '298'; // atualizar junto com cada APK novo (depois de subir o APK no Drive)
+const GAME_VERSION = '299'; // atualizar junto com cada APK novo (depois de subir o APK no Drive)
 
 // ---------- contas / save na nuvem ----------
 const DATA_FILE = path.join(process.env.DATA_DIR || __dirname, 'accounts.json');
@@ -543,3 +543,4 @@ function send(client, obj) {
 }
 const PORT = process.env.PORT || 8080;
 server.listen(PORT, () => console.log('Pokê Amigos servidor na porta ' + PORT));
+
