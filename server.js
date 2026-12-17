@@ -10,7 +10,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const rooms = {}; // sala -> Set de clientes
-const GAME_VERSION = '289'; // atualizar junto com cada APK novo (depois de subir o APK no Drive)
+const GAME_VERSION = '290'; // atualizar junto com cada APK novo (depois de subir o APK no Drive)
 
 // ---------- contas / save na nuvem ----------
 const DATA_FILE = path.join(process.env.DATA_DIR || __dirname, 'accounts.json');
@@ -509,12 +509,15 @@ server.on('upgrade', (req, socket) => {
         // v280: online so com conta (convite). APK vazado sem conta nao entra
         // na sala dos primos; cliente restaura a sessao e reconecta sozinho.
         const joinUser = userByToken(msg.token);
-        if (!joinUser) { send(client, { type: 'auth_error', error: 'Online só com conta. Entra na conta ou pede um convite pro Gui.' }); continue; }
+        if (!joinUser) { send(client, { type: 'auth_error', error: 'Online só com conta. Entra na conta ou pede um convite pro Gui.' });
+          setTimeout(() => { try { socket.end(); } catch (e) {} }, 120); continue; } // v290 fecha: cliente restaura sessao e reconecta limpo
         client.user = joinUser.name;
         client.room = String(msg.room || 'sala1').slice(0, 20);
         rooms[client.room] = rooms[client.room] || new Set();
         rooms[client.room].add(client);
         send(client, { type: 'welcome', id: client.id, room: client.room, players: rooms[client.room].size });
+      } else if (msg.type === 'ping290' && client.room) {
+        send(client, { type: 'pong290' }); // v290 heartbeat so pra quem mandou
       } else if (client.room) {
         msg.from = client.id;
         rooms[client.room].forEach(c => { if (c !== client) send(c, msg); });
