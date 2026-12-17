@@ -10,7 +10,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const rooms = {}; // sala -> Set de clientes
-const GAME_VERSION = '299'; // atualizar junto com cada APK novo (depois de subir o APK no Drive)
+const GAME_VERSION = '300'; // atualizar junto com cada APK novo (depois de subir o APK no Drive)
 
 // ---------- contas / save na nuvem ----------
 const DATA_FILE = path.join(process.env.DATA_DIR || __dirname, 'accounts.json');
@@ -27,31 +27,37 @@ try {
 const SUPA_URL = (process.env.SUPABASE_URL || '').replace(/\/$/, '');
 const SUPA_KEY = process.env.SUPABASE_SERVICE_KEY || '';
 let saveTimer = null;
+let persistChain300 = Promise.resolve();
 function persist() {
   if (saveTimer) return;
   saveTimer = setTimeout(() => {
     saveTimer = null;
+    const snapshot = JSON.stringify(db);
     try {
       const tmp = DATA_FILE + '.tmp';
-      fs.writeFileSync(tmp, JSON.stringify(db));
+      fs.writeFileSync(tmp, snapshot);
       fs.renameSync(tmp, DATA_FILE);
     } catch (e) { console.error('Erro salvando accounts.json:', e.message); }
     if (SUPA_URL && SUPA_KEY && typeof fetch === 'function') {
-      fetch(SUPA_URL + '/rest/v1/poke_state', {
+      // v300: grava em fila, na ordem; resposta lenta nao sobrescreve save novo
+      persistChain300 = persistChain300.then(() => fetch(SUPA_URL + '/rest/v1/poke_state', {
         method: 'POST',
         headers: { 'apikey': SUPA_KEY, 'Authorization': 'Bearer ' + SUPA_KEY,
           'Content-Type': 'application/json', 'Prefer': 'resolution=merge-duplicates' },
-        body: JSON.stringify({ id: 'main', data: db })
-      }).catch(e => console.error('Erro Supabase:', e.message));
+        body: JSON.stringify({ id: 'main', data: JSON.parse(snapshot) })
+      })).catch(e => console.error('Erro Supabase:', e.message));
     }
   }, 200);
 }
-// v264: carrega do Supabase ao ligar (se configurado), antes de aceitar saves
+// v264/v300: carrega do Supabase ao ligar e SO aceita login/save depois
+// disso. Antes, pedido durante a carga mexia no banco vazio e a carga
+// sobrescrevia (ou o persist gravava vazio por cima do Supabase).
 let dbReady = !(SUPA_URL && SUPA_KEY);
-if (!dbReady && typeof fetch === 'function') {
+function loadSupa300() {
+  if (dbReady) return;
   fetch(SUPA_URL + '/rest/v1/poke_state?id=eq.main&select=data', {
     headers: { 'apikey': SUPA_KEY, 'Authorization': 'Bearer ' + SUPA_KEY }
-  }).then(r => r.json()).then(rows => {
+  }).then(r => { if (!r.ok) throw new Error('Supabase HTTP ' + r.status); return r.json(); }).then(rows => {
     if (Array.isArray(rows) && rows[0] && rows[0].data && rows[0].data.users) {
       db = rows[0].data;
       if (!db.market || !Array.isArray(db.market.listings)) db.market = { listings: [], claims: [] };
@@ -59,8 +65,10 @@ if (!dbReady && typeof fetch === 'function') {
       console.log('Contas carregadas do Supabase (permanente).');
     }
     dbReady = true;
-  }).catch(e => { console.error('Erro carregando Supabase:', e.message); dbReady = true; });
-} else dbReady = true;
+  }).catch(e => { console.error('Erro carregando Supabase, tentando de novo:', e.message);
+    setTimeout(loadSupa300, 5000); });
+}
+if (!dbReady && typeof fetch === 'function') loadSupa300(); else dbReady = true;
 function saveScore(save) {
   let score = 0;
   if (!save || !save.profiles) return 0;
@@ -91,6 +99,28 @@ function progressHash276(save){
     try{const d=JSON.parse(raw);delete d.pos262;delete d.playerName;delete d.appearance;delete d.gender;return stable276(d);}catch(e){return String(raw);}
   });
   return crypto.createHash('sha256').update(parts.join('|')).digest('hex');
+}
+// v300: save que some com Pokemon do save guardado nao entra por cima
+const EVO_ROOT300 = {"2":1,"3":1,"5":4,"6":4,"8":7,"9":7,"11":10,"12":10,"14":13,"15":13,"17":16,"18":16,"20":19,"22":21,"24":23,"25":172,"26":172,"28":27,"30":29,"31":29,"33":32,"34":32,"35":173,"36":173,"38":37,"39":174,"40":174,"42":41,"44":43,"45":43,"47":46,"49":48,"51":50,"53":52,"55":54,"57":56,"59":58,"61":60,"62":60,"64":63,"65":63,"67":66,"68":66,"70":69,"71":69,"73":72,"75":74,"76":74,"78":77,"80":79,"82":81,"85":84,"87":86,"89":88,"91":90,"93":92,"94":92,"97":96,"99":98,"101":100,"103":102,"105":104,"106":236,"110":109,"112":111,"113":440,"117":116,"119":118,"121":120,"122":439,"124":238,"125":239,"126":240,"130":129,"134":133,"139":138,"141":140,"143":446,"148":147,"149":147,"153":152,"154":152,"156":155,"157":155,"159":158,"160":158,"162":161,"164":163,"166":165,"168":167,"169":41,"171":170,"176":175,"178":177,"180":179,"181":179,"183":298,"184":298,"185":438,"188":187,"189":187,"192":191,"195":194,"202":360,"205":204,"208":95,"210":209,"212":123,"217":216,"219":218,"221":220,"224":223,"226":458,"229":228,"230":116,"232":231,"233":137,"242":440,"247":246,"248":246,"253":252,"254":252,"256":255,"257":255,"259":258,"260":258,"262":261,"264":263,"266":265,"267":265,"269":268,"271":270,"272":270,"274":273,"275":273,"277":276,"279":278,"281":280,"282":280,"284":283,"286":285,"288":287,"289":287,"291":290,"294":293,"295":293,"297":296,"301":300,"305":304,"306":304,"308":307,"310":309,"315":406,"317":316,"319":318,"321":320,"323":322,"326":325,"329":328,"330":328,"332":331,"334":333,"340":339,"342":341,"344":343,"346":345,"348":347,"350":349,"354":353,"356":355,"358":433,"362":361,"364":363,"365":363,"367":366,"372":371,"373":371,"375":374,"376":374,"388":387,"389":387,"391":390,"392":390,"394":393,"395":393,"397":396,"398":396,"400":399,"402":401,"404":403,"405":403,"407":406,"409":408,"411":410,"414":412,"416":415,"419":418,"421":420,"423":422,"424":190,"426":425,"428":427,"429":200,"430":198,"432":431,"435":434,"437":436,"444":443,"445":443,"448":447,"450":449,"452":451,"454":453,"457":456,"460":459,"461":215,"462":81,"463":108,"464":111,"465":114,"466":239,"467":240,"468":175,"469":193,"472":207,"473":220,"474":137,"476":299,"477":355,"490":489,"496":495,"497":495,"499":498,"500":498,"502":501,"503":501,"505":504,"507":506,"508":506,"510":509,"512":511,"514":513,"516":515,"518":517,"520":519,"521":519,"523":522,"525":524,"526":524,"528":527,"530":529,"533":532,"534":532,"536":535,"537":535,"541":540,"542":540,"544":543,"545":543,"547":546,"549":548,"552":551,"553":551,"558":557,"560":559,"563":562,"565":564,"567":566,"569":568,"571":570,"573":572,"575":574,"576":574,"578":577,"579":577,"581":580,"583":582,"584":582,"586":585,"589":588,"591":590,"596":595,"598":597,"600":599,"601":599,"603":602,"604":602,"606":605,"608":607,"609":607,"611":610,"612":610,"614":613,"617":616,"620":619,"623":622,"625":624,"628":627,"630":629,"634":633,"635":633,"637":636,"651":650,"652":650,"654":653,"655":653,"657":656,"658":656,"660":659,"662":661,"663":661,"665":664,"666":664,"670":669,"671":669,"673":672,"675":674,"680":679,"683":682,"685":684,"687":686,"689":688,"691":690,"693":692,"695":694,"697":696,"699":698,"705":704,"706":704,"709":708,"713":712,"715":714,"723":722,"724":722,"726":725,"727":725,"729":728,"730":728,"732":731,"733":731,"735":734,"737":736,"738":736,"740":739,"743":742,"748":747,"750":749,"752":751,"754":753,"756":755,"758":757,"760":759,"762":761,"763":761,"768":767,"770":769,"773":772,"783":782,"784":782,"790":789,"791":789,"804":803,"809":808,"811":810,"812":810,"814":813,"815":813,"817":816,"818":816,"820":819,"822":821,"823":821,"825":824,"826":824,"828":827,"830":829,"832":831,"834":833,"836":835,"838":837,"839":837,"841":840,"844":843,"847":846,"851":850,"853":852,"855":854,"857":856,"858":856,"860":859,"861":859,"862":263,"864":222,"865":83,"866":439,"869":868,"873":872,"879":878,"886":885,"887":885,"899":234,"901":216,"904":211,"907":906,"908":906,"910":909,"911":909,"913":912,"914":912,"918":917,"920":919,"922":921,"923":921,"927":926,"929":928,"930":928,"933":932,"934":932,"936":935,"939":938,"941":940,"943":942,"945":944,"947":946,"949":948,"952":951,"954":953,"956":955,"958":957,"959":957,"961":960,"966":965,"970":969,"972":971,"975":974,"979":56,"981":203,"983":624,"997":996,"998":996,"1000":999,"1013":1012,"1018":884,"1019":1011};
+function monSigs300(save) {
+  const counts = {};
+  if (!save || !save.profiles) return counts;
+  for (const k of Object.keys(save.profiles)) {
+    try {
+      const d = JSON.parse(save.profiles[k]);
+      [].concat(d.team || [], d.pc || []).forEach(m => {
+        if (!m || !m.id) return;
+        const sig = m.uid ? 'uid:' + m.uid
+          : [EVO_ROOT300[m.id] || m.id, m.form || '', m.shiny ? 1 : 0, m.alpha ? 1 : 0, m.nick || ''].join('|'); // familia: evoluido = mesmo Pokemon
+        counts[sig] = (counts[sig] || 0) + 1;
+      });
+    } catch (e) {}
+  }
+  return counts;
+}
+function saveLosesMons300(incoming, stored) {
+  const inc = monSigs300(incoming), sto = monSigs300(stored);
+  return Object.keys(sto).some(sig => (inc[sig] || 0) < sto[sig]);
 }
 function hashPassword(password, salt) {
   return crypto.scryptSync(String(password), salt, 64).toString('hex');
@@ -392,6 +422,10 @@ const server = http.createServer((req, res) => {
     res.end(GAME_VERSION);
     return;
   }
+  if (!dbReady && req.method === 'POST') { // v300: espera o Supabase carregar
+    return sendJson(res, 503, { ok: false, code: 'loading',
+      error: 'Servidor carregando as contas. Tenta de novo em alguns segundos.' });
+  }
   if (req.method === 'POST' && url === '/register') {
     readBody(req, res, body => {
       const name = String(body.username || '').trim();
@@ -437,16 +471,19 @@ const server = http.createServer((req, res) => {
       const user = userByToken(body.token);
       if (!user) return sendJson(res, 401, { ok: false, error: 'Login expirado. Entra de novo.' });
       if (!body.save || typeof body.save !== 'object') return sendJson(res, 400, { ok: false, error: 'Save inválido.' });
-      // v264: aparelho com save fraco/velho NUNCA sobrescreve o forte/novo.
-      // Devolve 409 com o save da nuvem pro aparelho puxar ele.
-      if (user.save && !body.force) {
+      // v264/v300: aparelho com save velho/fraco ou sem Pokemon que a
+      // nuvem tem NUNCA sobrescreve. 409 devolve o save guardado pro
+      // aparelho mesclar (uniao) e subir o merge com a base fresca.
+      // 'force' nao fura isso: salvar por cima era o bug do tablet.
+      if (user.save) {
         const base = Number(body.baseSaveUpdatedAt || 0);
         const sameProgress = progressHash276(body.save) === progressHash276(user.save);
-        const staleBase = base && base < (user.saveUpdatedAt || 0);
+        const staleBase = base < (user.saveUpdatedAt || 0);
         const muchWeaker = saveScore(body.save) + 120 < saveScore(user.save);
-        if (!sameProgress && (staleBase || muchWeaker)) {
+        const losesMons = saveLosesMons300(body.save, user.save);
+        if (!sameProgress && (staleBase || muchWeaker || losesMons)) {
           return sendJson(res, 409, { ok: false, code: 'cloud_newer',
-            error: 'A nuvem tem um save mais novo/forte. Mesclando por personagem.',
+            error: 'A nuvem tem um save mais novo. Mesclando os aparelhos, nada se perde.',
             save: user.save, saveUpdatedAt: user.saveUpdatedAt || 0, saveRev: user.saveRev || 0 });
         }
       }
@@ -508,7 +545,7 @@ server.on('upgrade', (req, socket) => {
       if (msg.type === 'join') {
         // v280: online so com conta (convite). APK vazado sem conta nao entra
         // na sala dos primos; cliente restaura a sessao e reconecta sozinho.
-        const joinUser = userByToken(msg.token);
+        const joinUser = dbReady ? userByToken(msg.token) : null; // v300
         if (!joinUser) { send(client, { type: 'auth_error', error: 'Online só com conta. Entra na conta ou pede um convite pro Gui.' });
           setTimeout(() => { try { socket.end(); } catch (e) {} }, 120); continue; } // v290 fecha: cliente restaura sessao e reconecta limpo
         client.user = joinUser.name;
@@ -543,4 +580,3 @@ function send(client, obj) {
 }
 const PORT = process.env.PORT || 8080;
 server.listen(PORT, () => console.log('Pokê Amigos servidor na porta ' + PORT));
-
