@@ -10,7 +10,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const rooms = {}; // sala -> Set de clientes
-const GAME_VERSION = '304'; // atualizar junto com cada APK novo (depois de subir o APK no Drive)
+const GAME_VERSION = '309'; // atualizar junto com cada APK novo (depois de subir o APK no Drive)
 
 // ---------- contas / save na nuvem ----------
 const DATA_FILE = path.join(process.env.DATA_DIR || __dirname, 'accounts.json');
@@ -38,7 +38,7 @@ function persist() {
       fs.writeFileSync(tmp, snapshot);
       fs.renameSync(tmp, DATA_FILE);
     } catch (e) { console.error('Erro salvando accounts.json:', e.message); }
-    if (SUPA_URL && SUPA_KEY && typeof fetch === 'function') {
+    if (SUPA_URL && SUPA_KEY && typeof fetch === 'function' && supaLoaded308) { // v308: sem carga confirmada, nao sobrescreve a nuvem
       // v300: grava em fila, na ordem; resposta lenta nao sobrescreve save novo
       persistChain300 = persistChain300.then(() => fetch(SUPA_URL + '/rest/v1/poke_state', {
         method: 'POST',
@@ -53,22 +53,80 @@ function persist() {
 // disso. Antes, pedido durante a carga mexia no banco vazio e a carga
 // sobrescrevia (ou o persist gravava vazio por cima do Supabase).
 let dbReady = !(SUPA_URL && SUPA_KEY);
-function loadSupa300() {
-  if (dbReady) return;
-  fetch(SUPA_URL + '/rest/v1/poke_state?id=eq.main&select=data', {
-    headers: { 'apikey': SUPA_KEY, 'Authorization': 'Bearer ' + SUPA_KEY }
-  }).then(r => { if (!r.ok) throw new Error('Supabase HTTP ' + r.status); return r.json(); }).then(rows => {
-    if (Array.isArray(rows) && rows[0] && rows[0].data && rows[0].data.users) {
-      db = rows[0].data;
-      if (!db.market || !Array.isArray(db.market.listings)) db.market = { listings: [], claims: [] };
-      if (!db.invites || typeof db.invites !== 'object') db.invites = {};
-      console.log('Contas carregadas do Supabase (permanente).');
-    }
-    dbReady = true;
-  }).catch(e => { console.error('Erro carregando Supabase, tentando de novo:', e.message);
-    setTimeout(loadSupa300, 5000); });
+let supaLoaded308 = !(SUPA_URL && SUPA_KEY); // v308: so grava na nuvem depois de carregar
+let supaDegraded308 = false;
+let supaAttempts308 = 0;
+const supaStarted308 = Date.now();
+let dbWaiters308 = [];
+function setDbReady308() {
+  dbReady = true;
+  const waiters = dbWaiters308; dbWaiters308 = [];
+  waiters.forEach(fn => { try { fn(); } catch (e) {} });
 }
-if (!dbReady && typeof fetch === 'function') loadSupa300(); else dbReady = true;
+function waitDbReady308(ms) {
+  if (dbReady) return Promise.resolve(true);
+  return new Promise(resolve => {
+    const timer = setTimeout(() => resolve(dbReady), ms);
+    dbWaiters308.push(() => { clearTimeout(timer); resolve(true); });
+  });
+}
+function normalizeDb308(d) {
+  if (!d.market || !Array.isArray(d.market.listings)) d.market = { listings: [], claims: [] };
+  if (!Array.isArray(d.market.claims)) d.market.claims = [];
+  if (!d.invites || typeof d.invites !== 'object') d.invites = {};
+  if (!d.users || typeof d.users !== 'object') d.users = {};
+  return d;
+}
+function mergeDb308(remote) {
+  // v308: servidor funcionou degradado (convite/conta criados sem a nuvem).
+  // Quando o Supabase volta, mescla sem apagar ninguem: local vence no que
+  // mexeu por ultimo (saveUpdatedAt/createdAt), resto vem da nuvem.
+  const local = normalizeDb308(db);
+  const merged = normalizeDb308(remote);
+  Object.keys(local.users).forEach(k => {
+    const lu = local.users[k], ru = merged.users[k];
+    if (!ru || (lu.saveUpdatedAt || 0) >= (ru.saveUpdatedAt || 0)) merged.users[k] = lu;
+  });
+  Object.keys(local.invites).forEach(k => { merged.invites[k] = local.invites[k]; });
+  const listingIds = new Set(merged.market.listings.map(x => x && x.id));
+  local.market.listings.forEach(x => { if (x && !listingIds.has(x.id)) merged.market.listings.push(x); });
+  const claimIds = new Set(merged.market.claims.map(x => x && x.id));
+  local.market.claims.forEach(x => { if (x && !claimIds.has(x.id)) merged.market.claims.push(x); });
+  return merged;
+}
+function loadSupa300() {
+  if (supaLoaded308) return;
+  supaAttempts308++;
+  const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), 8000) : null;
+  fetch(SUPA_URL + '/rest/v1/poke_state?id=eq.main&select=data', {
+    headers: { 'apikey': SUPA_KEY, 'Authorization': 'Bearer ' + SUPA_KEY },
+    signal: ctrl ? ctrl.signal : undefined
+  }).then(r => { if (!r.ok) throw new Error('Supabase HTTP ' + r.status); return r.json(); }).then(rows => {
+    if (timer) clearTimeout(timer);
+    const remote = (Array.isArray(rows) && rows[0] && rows[0].data && rows[0].data.users)
+      ? normalizeDb308(rows[0].data) : normalizeDb308({ users: {}, invites: {}, market: { listings: [], claims: [] } });
+    db = supaDegraded308 ? mergeDb308(remote) : remote;
+    supaLoaded308 = true;
+    supaDegraded308 = false;
+    console.log('Contas carregadas do Supabase (permanente).');
+    setDbReady308();
+    persist();
+  }).catch(e => {
+    if (timer) clearTimeout(timer);
+    console.error('Erro carregando Supabase, tentando de novo:', e.message);
+    // v308: nao trava o jogo pra sempre no "carregando as contas".
+    // Depois de ~12s libera login/convite em modo degradado (local),
+    // sem gravar por cima da nuvem, e continua tentando carregar.
+    if (!dbReady && Date.now() - supaStarted308 > 12000) {
+      supaDegraded308 = true;
+      console.error('Supabase nao carregou: modo degradado liberado (convite/login locais, nuvem preservada).');
+      setDbReady308();
+    }
+    setTimeout(loadSupa300, Math.min(15000, 2000 * supaAttempts308));
+  });
+}
+if (!dbReady && typeof fetch === 'function') loadSupa300(); else { dbReady = true; supaLoaded308 = true; }
 function saveScore(save) {
   let score = 0;
   if (!save || !save.profiles) return 0;
@@ -241,7 +299,7 @@ function handleInvite(url, body, res) {
     const code = makeInviteCode(key);
     db.invites[inviteHash(code)] = { username: name, key: key, createdBy: user.name, createdAt: Date.now(), usedBy: null, usedAt: null, revoked: false };
     persist();
-    return sendJson(res, 200, { ok: true, username: name, code: code, signed: !!INVITE_SECRET });
+    return sendJson(res, 200, { ok: true, username: name, code: code, signed: !!INVITE_SECRET, degraded: supaDegraded308 }); // v308
   }
   return sendJson(res, 404, { ok: false, error: 'Rota de convite desconhecida.' });
 }
@@ -406,7 +464,7 @@ function handleMarket(url, body, res) {
   return sendJson(res, 404, { ok: false, error: 'Rota de mercado desconhecida.' });
 }
 
-const server = http.createServer((req, res) => {
+function handleRequest308(req, res) {
   const url = (req.url || '/').split('?')[0];
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
@@ -422,9 +480,10 @@ const server = http.createServer((req, res) => {
     res.end(GAME_VERSION);
     return;
   }
-  if (!dbReady && req.method === 'POST') { // v300: espera o Supabase carregar
-    return sendJson(res, 503, { ok: false, code: 'loading',
-      error: 'Servidor carregando as contas. Tenta de novo em alguns segundos.' });
+  if (url === '/health') { // v308: diagnostico sem segredo
+    return sendJson(res, 200, { ok: true, version: GAME_VERSION, dbReady: dbReady,
+      supabaseLoaded: supaLoaded308, degraded: supaDegraded308,
+      users: Object.keys(db.users).length, invites: Object.keys(db.invites).length });
   }
   if (req.method === 'POST' && url === '/register') {
     readBody(req, res, body => {
@@ -513,6 +572,20 @@ const server = http.createServer((req, res) => {
   }
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Access-Control-Allow-Origin': '*' });
   res.end('Pokê Amigos servidor online! Salas ativas: ' + Object.keys(rooms).length);
+}
+const server = http.createServer((req, res) => {
+  const url = (req.url || '/').split('?')[0];
+  // v308: POST durante a carga ESPERA (ate 20s) em vez de devolver
+  // "carregando as contas" na hora — era isso que impedia gerar convite.
+  if (req.method === 'POST' && !dbReady) {
+    waitDbReady308(20000).then(ready => {
+      if (!ready) return sendJson(res, 503, { ok: false, code: 'loading',
+        error: 'Servidor carregando as contas. Tenta de novo em alguns segundos.' });
+      handleRequest308(req, res);
+    });
+    return;
+  }
+  handleRequest308(req, res);
 });
 
 // ---------- multiplayer (relay WebSocket, igual antes) ----------
