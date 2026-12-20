@@ -10,7 +10,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const rooms = {}; // sala -> Set de clientes
-const GAME_VERSION = '318'; // atualizar junto com cada APK novo (depois de subir o APK no Drive)
+const GAME_VERSION = '321'; // atualizar junto com cada APK novo (depois de subir o APK no Drive)
 
 // ---------- contas / save na nuvem ----------
 const DATA_FILE = path.join(process.env.DATA_DIR || __dirname, 'accounts.json');
@@ -176,9 +176,21 @@ function monSigs300(save) {
   }
   return counts;
 }
+function releasedUids319(save) { // v319: Pokemon soltos no PC (lapides) nao contam como perda
+  const out = new Set();
+  if (!save || !save.profiles) return out;
+  for (const k of Object.keys(save.profiles)) {
+    try {
+      const d = JSON.parse(save.profiles[k]);
+      (Array.isArray(d.released319) ? d.released319 : []).forEach(r => { if (r && r.uid) out.add(r.uid); });
+    } catch (e) {}
+  }
+  return out;
+}
 function saveLosesMons300(incoming, stored) {
   const inc = monSigs300(incoming), sto = monSigs300(stored);
-  return Object.keys(sto).some(sig => (inc[sig] || 0) < sto[sig]);
+  const rel = releasedUids319(incoming);
+  return Object.keys(sto).some(sig => (inc[sig] || 0) < sto[sig] && !(sig.startsWith('uid:') && rel.has(sig.slice(4))));
 }
 function hashPassword(password, salt) {
   return crypto.scryptSync(String(password), salt, 64).toString('hex');
@@ -538,7 +550,8 @@ function handleRequest308(req, res) {
         const base = Number(body.baseSaveUpdatedAt || 0);
         const sameProgress = progressHash276(body.save) === progressHash276(user.save);
         const staleBase = base < (user.saveUpdatedAt || 0);
-        const muchWeaker = saveScore(body.save) + 120 < saveScore(user.save);
+        const _relNew319 = [...releasedUids319(body.save)].some(u => !releasedUids319(user.save).has(u));
+        const muchWeaker = saveScore(body.save) + 120 < saveScore(user.save) && !(!staleBase && _relNew319); // v319 soltar nao e save fraco
         const losesMons = saveLosesMons300(body.save, user.save);
         if (!sameProgress && (staleBase || muchWeaker || losesMons)) {
           return sendJson(res, 409, { ok: false, code: 'cloud_newer',
