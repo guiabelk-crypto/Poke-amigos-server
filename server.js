@@ -10,7 +10,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const rooms = {}; // sala -> Set de clientes
-const GAME_VERSION = '333'; // atualizar junto com cada APK novo (depois de subir o APK no Drive)
+const GAME_VERSION = '334'; // atualizar junto com cada APK novo (depois de subir o APK no Drive)
 
 // ---------- contas / save na nuvem ----------
 const DATA_FILE = path.join(process.env.DATA_DIR || __dirname, 'accounts.json');
@@ -22,6 +22,7 @@ try {
   if (!db.market || !Array.isArray(db.market.listings)) db.market = { listings: [], claims: [] };
   if (!Array.isArray(db.market.claims)) db.market.claims = [];
   if (!db.invites || typeof db.invites !== 'object') db.invites = {};
+  if (!Array.isArray(db.trades334)) db.trades334 = [];
 } catch (e) { /* primeira vez: começa vazio */ }
 
 const SUPA_URL = (process.env.SUPABASE_URL || '').replace(/\/$/, '');
@@ -75,6 +76,7 @@ function normalizeDb308(d) {
   if (!Array.isArray(d.market.claims)) d.market.claims = [];
   if (!d.invites || typeof d.invites !== 'object') d.invites = {};
   if (!d.users || typeof d.users !== 'object') d.users = {};
+  if (!Array.isArray(d.trades334)) d.trades334 = [];
   return d;
 }
 function mergeDb308(remote) {
@@ -92,6 +94,8 @@ function mergeDb308(remote) {
   local.market.listings.forEach(x => { if (x && !listingIds.has(x.id)) merged.market.listings.push(x); });
   const claimIds = new Set(merged.market.claims.map(x => x && x.id));
   local.market.claims.forEach(x => { if (x && !claimIds.has(x.id)) merged.market.claims.push(x); });
+  const tradeIds334 = new Set(merged.trades334.map(x => x && x.id));
+  local.trades334.forEach(x => { if (x && !tradeIds334.has(x.id)) merged.trades334.push(x); });
   return merged;
 }
 function loadSupa300() {
@@ -572,6 +576,130 @@ function handleRequest308(req, res) {
       const user = userByToken(body.token);
       if (!user) return sendJson(res, 401, { ok: false, error: 'Login expirado. Entra de novo.' });
       sendJson(res, 200, { ok: true, username: user.name, save: user.save, saveUpdatedAt: user.saveUpdatedAt || 0, saveRev: user.saveRev || 0, isAdmin: isAdminUser(user) });
+    });
+    return;
+  }
+  if (req.method === 'POST' && url === '/ranking') { // v334 ranking entre amigos (so com login)
+    readBody(req, res, body => {
+      const user = userByToken(body.token);
+      if (!user) return sendJson(res, 401, { ok: false, error: 'Login expirado. Entra de novo.' });
+      const ranking = Object.keys(db.users).map(key => {
+        const u = db.users[key];
+        let best = null;
+        const profiles = (u.save && u.save.profiles) || {};
+        Object.keys(profiles).forEach(pk => {
+          let sv = null; try { sv = JSON.parse(profiles[pk]); } catch (e) {}
+          if (!sv) return;
+          const mons = [].concat(Array.isArray(sv.team) ? sv.team : [], Array.isArray(sv.pc) ? sv.pc : []);
+          const row = {
+            name: String(sv.playerName || u.name || key).slice(0, 24),
+            badges: Math.max(Number(sv.badges) || 0, sv.gyms ? Object.keys(sv.gyms).length : 0),
+            maxLv: mons.reduce((a, m) => Math.max(a, Number(m && m.lv) || 0), 0),
+            shinies: mons.filter(m => m && m.shiny).length,
+            fish: sv.fishRecord ? { name: String(sv.fishRecord.name || '').slice(0, 24), size: Number(sv.fishRecord.size) || 0 } : null,
+            updatedAt: u.saveUpdatedAt || 0
+          };
+          if (!best || row.badges > best.badges || (row.badges === best.badges && row.maxLv > best.maxLv)) best = row;
+        });
+        return best || { name: String(u.name || key).slice(0, 24), badges: 0, maxLv: 0, shinies: 0, fish: null, updatedAt: u.saveUpdatedAt || 0 };
+      });
+      sendJson(res, 200, { ok: true, ranking: ranking });
+    });
+    return;
+  }
+  // v334 troca online segura: proposta -> outro confirma vendo os dois ->
+  // servidor troca atomico nos saves da nuvem (sem perder nem duplicar).
+  if (req.method === 'POST' && url.indexOf('/trade334/') === 0) {
+    readBody(req, res, body => {
+      const me = userByToken(body.token);
+      if (!me) return sendJson(res, 401, { ok: false, error: 'Login expirado. Entra de novo.' });
+      const myKey = Object.keys(db.users).find(k => db.users[k] === me);
+      if (!Array.isArray(db.trades334)) db.trades334 = [];
+      const now334 = Date.now();
+      db.trades334 = db.trades334.filter(t => t && (t.status === 'pending' ? now334 - t.at < 7 * 86400000 : now334 - (t.doneAt || t.at) < 86400000));
+      function profileOf334(u, pk) {
+        if (!u.save || !u.save.profiles || !['pokeProfile1','pokeProfile2','pokeProfile3'].includes(pk)) return null;
+        try { return JSON.parse(u.save.profiles[pk]); } catch (e) { return null; }
+      }
+      function findMon334(sv, uid) {
+        for (const where of ['team', 'pc']) {
+          const arr = Array.isArray(sv[where]) ? sv[where] : [];
+          const idx = arr.findIndex(m => m && m.uid === uid);
+          if (idx >= 0) return { where, idx, mon: arr[idx] };
+        }
+        return null;
+      }
+      function publicTrade334(t) {
+        return { id: t.id, status: t.status, mine: t.from === myKey,
+          fromName: t.fromName, toName: t.toName, mon: t.mon, at: t.at,
+          receivedUid: t.from === myKey ? t.receivedByFrom : t.receivedByTo,
+          seenByMe: t.from === myKey ? !!t.seenFrom : !!t.seenTo };
+      }
+      if (url === '/trade334/create') {
+        const toKey = String(body.to || '').trim().toLowerCase();
+        const other = db.users[toKey];
+        if (!other) return sendJson(res, 404, { ok: false, error: 'Esse usuário não tem conta no jogo. Confere o nome.' });
+        if (toKey === myKey) return sendJson(res, 400, { ok: false, error: 'Não dá pra trocar contigo mesmo.' });
+        const sv = profileOf334(me, body.profile);
+        if (!sv) return sendJson(res, 400, { ok: false, error: 'Save da nuvem não encontrado. Entra no jogo e espera sincronizar.' });
+        const found = findMon334(sv, body.uid);
+        if (!found) return sendJson(res, 400, { ok: false, error: 'Esse Pokémon não tá no teu save da nuvem. Espera sincronizar e tenta de novo.' });
+        if (db.trades334.some(t => t.status === 'pending' && t.from === myKey && t.uid === body.uid))
+          return sendJson(res, 409, { ok: false, error: 'Esse Pokémon já tá numa proposta esperando.' });
+        const trade = { id: crypto.randomBytes(8).toString('hex'), status: 'pending',
+          from: myKey, to: toKey, fromName: sv.playerName || me.name, toName: other.name,
+          profile: body.profile, uid: body.uid,
+          mon: { id: found.mon.id, lv: found.mon.lv, shiny: !!found.mon.shiny, form: found.mon.form || null, held: found.mon.held || null },
+          at: now334 };
+        db.trades334.push(trade); persist();
+        return sendJson(res, 200, { ok: true, trade: publicTrade334(trade) });
+      }
+      if (url === '/trade334/list') {
+        const mine = db.trades334.filter(t => t.from === myKey || t.to === myKey);
+        const out = mine.map(publicTrade334);
+        let changed = false;
+        mine.forEach(t => { if (t.status === 'done') {
+          if (t.from === myKey && !t.seenFrom) { t.seenFrom = true; changed = true; }
+          if (t.to === myKey && !t.seenTo) { t.seenTo = true; changed = true; } } });
+        if (changed) persist();
+        return sendJson(res, 200, { ok: true, trades: out });
+      }
+      if (url === '/trade334/cancel') {
+        const t = db.trades334.find(x => x.id === body.id && x.status === 'pending' && (x.from === myKey || x.to === myKey));
+        if (!t) return sendJson(res, 404, { ok: false, error: 'Proposta não encontrada (talvez já foi cancelada).' });
+        t.status = 'cancelled'; t.doneAt = now334; persist();
+        return sendJson(res, 200, { ok: true });
+      }
+      if (url === '/trade334/accept') {
+        const t = db.trades334.find(x => x.id === body.id && x.status === 'pending' && x.to === myKey);
+        if (!t) return sendJson(res, 404, { ok: false, error: 'Proposta não encontrada (talvez foi cancelada). Nada foi trocado.' });
+        const fromUser = db.users[t.from];
+        const svFrom = profileOf334(fromUser, t.profile);
+        const svTo = profileOf334(me, body.profile);
+        if (!svFrom || !svTo) return sendJson(res, 400, { ok: false, error: 'Save da nuvem não encontrado. Nada foi trocado.' });
+        const a = findMon334(svFrom, t.uid);
+        const b = findMon334(svTo, body.uid);
+        if (!a || !b) return sendJson(res, 409, { ok: false, error: 'Um dos Pokémon não tá mais no save da nuvem. Nada foi trocado.' });
+        // troca atomica: objetos trocam de lugar nos dois saves
+        const monA = JSON.parse(JSON.stringify(a.mon));
+        const monB = JSON.parse(JSON.stringify(b.mon));
+        monA.hp = monA.max; monB.hp = monB.max;
+        svFrom[a.where][a.idx] = monB;
+        svTo[b.where][b.idx] = monA;
+        svFrom.tradedAway334 = (Array.isArray(svFrom.tradedAway334) ? svFrom.tradedAway334 : []).concat([{ uid: t.uid, at: now334 }]);
+        svTo.tradedAway334 = (Array.isArray(svTo.tradedAway334) ? svTo.tradedAway334 : []).concat([{ uid: body.uid, at: now334 }]);
+        svFrom.caught = svFrom.caught || {}; svFrom.caught[monB.id] = 1;
+        svTo.caught = svTo.caught || {}; svTo.caught[monA.id] = 1;
+        fromUser.save.profiles[t.profile] = JSON.stringify(svFrom);
+        me.save.profiles[body.profile] = JSON.stringify(svTo);
+        fromUser.saveUpdatedAt = now334; fromUser.saveRev = (fromUser.saveRev || 0) + 1;
+        me.saveUpdatedAt = now334; me.saveRev = (me.saveRev || 0) + 1;
+        t.status = 'done'; t.doneAt = now334;
+        t.receivedByFrom = monB.uid; t.receivedByTo = monA.uid; t.seenTo = true;
+        persist();
+        return sendJson(res, 200, { ok: true, receivedUid: monA.uid });
+      }
+      return sendJson(res, 404, { ok: false, error: 'Rota de troca desconhecida.' });
     });
     return;
   }
