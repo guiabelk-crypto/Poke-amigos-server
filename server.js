@@ -10,7 +10,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const rooms = {}; // sala -> Set de clientes
-const GAME_VERSION = '335'; // atualizar junto com cada APK novo (depois de subir o APK no Drive)
+const GAME_VERSION = '336'; // atualizar junto com cada APK novo (depois de subir o APK no Drive)
 
 // ---------- contas / save na nuvem ----------
 const DATA_FILE = path.join(process.env.DATA_DIR || __dirname, 'accounts.json');
@@ -499,7 +499,8 @@ function handleRequest308(req, res) {
   if (url === '/health') { // v308: diagnostico sem segredo
     return sendJson(res, 200, { ok: true, version: GAME_VERSION, dbReady: dbReady,
       supabaseLoaded: supaLoaded308, degraded: supaDegraded308,
-      users: Object.keys(db.users).length, invites: Object.keys(db.invites).length });
+      users: Object.keys(db.users).length, invites: Object.keys(db.invites).length,
+      online: Object.keys(rooms).reduce((a, r) => a + rooms[r].size, 0) }); // v336 presenca: so contagem, sem nome/dado
   }
   if (req.method === 'POST' && url === '/register') {
     readBody(req, res, body => {
@@ -753,7 +754,7 @@ server.on('upgrade', (req, socket) => {
         payload = Buffer.from(payload.map((v, i) => v ^ mask[i % 4]));
       }
       client.buf = client.buf.slice(off + len);
-      if ((b0 & 0x0f) === 8) { socket.end(); return; }
+      if ((b0 & 0x0f) === 8) { leave(); socket.end(); return; } // v336 fecha presenca no close frame
       if ((b0 & 0x0f) !== 1) continue;
       let msg; try { msg = JSON.parse(payload.toString()); } catch (e) { continue; }
       if (msg.type === 'join') {
@@ -763,26 +764,54 @@ server.on('upgrade', (req, socket) => {
         if (!joinUser) { send(client, { type: 'auth_error', error: 'Online só com conta. Entra na conta ou pede um convite pro Gui.' });
           setTimeout(() => { try { socket.end(); } catch (e) {} }, 120); continue; } // v290 fecha: cliente restaura sessao e reconecta limpo
         client.user = joinUser.name;
+        client.cid = String(msg.cid || client.id).slice(0, 40); // v336 identidade estavel p/ roster/presenca
+        client.name = client.user;
         client.room = String(msg.room || 'sala1').slice(0, 20);
         rooms[client.room] = rooms[client.room] || new Set();
         rooms[client.room].add(client);
-        send(client, { type: 'welcome', id: client.id, room: client.room, players: rooms[client.room].size });
+        const online336 = rooms[client.room].size;
+        send(client, { type: 'welcome', id: client.id, cid: client.cid, room: client.room, players: online336 });
+        // v336 roster: quem entra ja recebe quem esta na sala (ultima posicao
+        // conhecida), sem depender do proximo pos de cada um chegar.
+        const roster336 = [];
+        rooms[client.room].forEach(c => { if (c !== client) roster336.push(Object.assign({}, c.lastPos || {},
+          { type: 'pos', cid: c.cid || c.id, from: c.id, name: (c.lastPos && c.lastPos.name) || c.name || c.user,
+            user: c.user || '', presence336: true })); });
+        send(client, { type: 'roster336', room: client.room, online: online336, players: roster336 });
+        rooms[client.room].forEach(c => { if (c !== client) send(c,
+          { type: 'presence336', event: 'join', cid: client.cid, from: client.id,
+            name: client.name, user: client.user, online: online336 }); });
       } else if (msg.type === 'ping290' && client.room) {
         send(client, { type: 'pong290' }); // v290 heartbeat so pra quem mandou
       } else if (client.room) {
         msg.from = client.id;
+        if (msg.type === 'pos') { // v336 guarda ultima posicao p/ roster de quem entrar depois
+          client.cid = String(msg.cid || client.cid || client.id).slice(0, 40);
+          client.name = String(msg.name || client.name || client.user || '').slice(0, 40);
+          client.lastPos = Object.assign({}, msg, { cid: client.cid, name: client.name, user: client.user || msg.user || '' });
+          delete client.lastPos.from;
+        }
         rooms[client.room].forEach(c => { if (c !== client) send(c, msg); });
       }
     }
   });
   const leave = () => {
+    if (client._left336) return; client._left336 = true; // close+error disparam 2x
     if (client.room && rooms[client.room]) {
-      rooms[client.room].delete(client);
-      rooms[client.room].forEach(c => send(c, { type: 'leave', from: client.id }));
-      if (!rooms[client.room].size) delete rooms[client.room];
+      const room336 = client.room;
+      rooms[room336].delete(client);
+      const online336 = rooms[room336].size;
+      rooms[room336].forEach(c => { send(c, { type: 'leave', from: client.id, cid: client.cid || client.id });
+        send(c, { type: 'presence336', event: 'leave', cid: client.cid || client.id, from: client.id,
+          name: client.name || client.user || '', user: client.user || '', online: online336 }); });
+      if (!rooms[room336].size) delete rooms[room336];
+      client.room = null;
     }
   };
   socket.on('close', leave); socket.on('error', leave);
+  // v336: FIN sem close frame (app morto/rede caiu) deixava o socket em
+  // CLOSE-WAIT e o fantasma ficava na sala pra sempre (leave nunca saia).
+  socket.on('end', () => { leave(); try { socket.end(); } catch (e) {} });
 });
 function send(client, obj) {
   const data = Buffer.from(JSON.stringify(obj));
