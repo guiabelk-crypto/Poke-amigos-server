@@ -10,7 +10,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const rooms = {}; // sala -> Set de clientes
-const GAME_VERSION = '351'; // atualizar junto com cada APK novo (depois de subir o APK no Drive)
+const GAME_VERSION = '359'; // atualizar junto com cada APK novo (depois de subir o APK no Drive)
 
 // ---------- contas / save na nuvem ----------
 const DATA_FILE = path.join(process.env.DATA_DIR || __dirname, 'accounts.json');
@@ -505,7 +505,7 @@ function handleRequest308(req, res) {
     return;
   }
   if (url === '/version') {
-    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Access-Control-Allow-Origin': '*' });
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' }); // v352 versao sem cache
     res.end(GAME_VERSION);
     return;
   }
@@ -571,7 +571,10 @@ function handleRequest308(req, res) {
         const _relNew319 = [...releasedUids319(body.save)].some(u => !releasedUids319(user.save).has(u));
         const muchWeaker = saveScore(body.save) + 120 < saveScore(user.save) && !(!staleBase && _relNew319); // v319 soltar nao e save fraco
         const losesMons = saveLosesMons300(body.save, user.save);
-        if (!sameProgress && (staleBase || muchWeaker || losesMons)) {
+        const _teamAt352 = sv => { let mx = 0; const pr = (sv && sv.profiles) || {};
+          Object.keys(pr).forEach(k => { try { const d = JSON.parse(pr[k]); mx = Math.max(mx, Number(d && d.teamAt352) || 0); } catch (e) {} }); return mx; };
+        const staleTeam352 = _teamAt352(body.save) < _teamAt352(user.save); // v352 equipe velha nao reverte a nova
+        if (!sameProgress && (staleBase || muchWeaker || losesMons || staleTeam352)) {
           return sendJson(res, 409, { ok: false, code: 'cloud_newer',
             error: 'A nuvem tem um save mais novo. Mesclando os aparelhos, nada se perde.',
             save: user.save, saveUpdatedAt: user.saveUpdatedAt || 0, saveRev: user.saveRev || 0 });
