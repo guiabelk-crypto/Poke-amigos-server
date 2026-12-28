@@ -10,7 +10,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const rooms = {}; // sala -> Set de clientes
-const GAME_VERSION = '359'; // atualizar junto com cada APK novo (depois de subir o APK no Drive)
+const GAME_VERSION = '360'; // atualizar junto com cada APK novo (depois de subir o APK no Drive)
 
 // ---------- contas / save na nuvem ----------
 const DATA_FILE = path.join(process.env.DATA_DIR || __dirname, 'accounts.json');
@@ -608,17 +608,21 @@ function handleRequest308(req, res) {
           let sv = null; try { sv = JSON.parse(profiles[pk]); } catch (e) {}
           if (!sv) return;
           const mons = [].concat(Array.isArray(sv.team) ? sv.team : [], Array.isArray(sv.pc) ? sv.pc : []);
+          const LEG360 = new Set([144,145,146,150,151,243,244,245,249,250,251,377,378,379,380,381,382,383,384,385,386,480,481,482,483,484,485,486,487,488,489,490,491,492,493,494,638,639,640,641,642,643,644,645,646,647,648,649,716,717,718,719,720,721,772,773,785,786,787,788,789,790,791,792,793,794,795,796,797,798,799,800,801,802,803,804,805,806,807,808,809,888,889,890,891,892,893,894,895,896,897,898,905,1001,1002,1003,1004,1005,1006,1007,1008,1009,1010,1014,1015,1016,1017,1018,1019,1020,1021,1022,1023,1024,1025]);
+          const ap360 = (sv.appearance && typeof sv.appearance === 'object') ? sv.appearance : {};
           const row = {
             name: String(sv.playerName || u.name || key).slice(0, 24),
-            badges: Math.max(Number(sv.badges) || 0, sv.gyms ? Object.keys(sv.gyms).length : 0),
-            maxLv: mons.reduce((a, m) => Math.max(a, Number(m && m.lv) || 0), 0),
+            badges: Math.min(8, Math.max(Number(sv.badges) || 0, sv.gyms ? Object.keys(sv.gyms).length : 0)),
+            maxLv: Math.min(100, mons.reduce((a, m) => Math.max(a, Number(m && m.lv) || 0), 0)),
             shinies: mons.filter(m => m && m.shiny).length,
+            legendaries: mons.filter(m => m && LEG360.has(Number(m.id))).length,
+            appearance: { style: /^[a-z0-9\/_-]+$/i.test(String(ap360.style||'')) ? String(ap360.style).slice(0,40) : 'trainer', gender: ap360.gender==='F'?'F':'M', clothes: /^#[0-9a-f]{6}$/i.test(String(ap360.clothes||sv.clothes||'')) ? String(ap360.clothes||sv.clothes) : '#e53e3e' },
             fish: sv.fishRecord ? { name: String(sv.fishRecord.name || '').slice(0, 24), size: Number(sv.fishRecord.size) || 0 } : null,
             updatedAt: u.saveUpdatedAt || 0
           };
           if (!best || row.badges > best.badges || (row.badges === best.badges && row.maxLv > best.maxLv)) best = row;
         });
-        return best || { name: String(u.name || key).slice(0, 24), badges: 0, maxLv: 0, shinies: 0, fish: null, updatedAt: u.saveUpdatedAt || 0 };
+        return best || { name: String(u.name || key).slice(0, 24), badges: 0, maxLv: 0, shinies: 0, legendaries: 0, appearance: { style: 'trainer', gender: 'M', clothes: '#e53e3e' }, fish: null, updatedAt: u.saveUpdatedAt || 0 };
       });
       sendJson(res, 200, { ok: true, ranking: ranking });
     });
