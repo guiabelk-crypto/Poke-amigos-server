@@ -10,7 +10,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const rooms = {}; // sala -> Set de clientes
-const GAME_VERSION = '367'; // atualizar junto com cada APK novo (depois de subir o APK no Drive)
+const GAME_VERSION = '368'; // atualizar junto com cada APK novo (depois de subir o APK no Drive)
 
 // ---------- contas / save na nuvem ----------
 const DATA_FILE = path.join(process.env.DATA_DIR || __dirname, 'accounts.json');
@@ -571,12 +571,14 @@ function handleRequest308(req, res) {
         const _relNew319 = [...releasedUids319(body.save)].some(u => !releasedUids319(user.save).has(u));
         const muchWeaker = saveScore(body.save) + 120 < saveScore(user.save) && !(!staleBase && _relNew319); // v319 soltar nao e save fraco
         const losesMons = saveLosesMons300(body.save, user.save);
-        const _teamAt352 = sv => { let mx = 0; const pr = (sv && sv.profiles) || {};
-          Object.keys(pr).forEach(k => { try { const d = JSON.parse(pr[k]); mx = Math.max(mx, Number(d && d.teamAt352) || 0); } catch (e) {} }); return mx; };
+        const _teamCompAt368 = sv => { let mx = 0; const pr = (sv && sv.profiles) || {};
+          Object.keys(pr).forEach(k => { try { const d = JSON.parse(pr[k]); mx = Math.max(mx, Number(d && d.teamCompAt368) || 0); } catch (e) {} }); return mx; };
         const _teamScore367 = sv => { let sc = 0; const pr = (sv && sv.profiles) || {};
           Object.keys(pr).forEach(k => { try { const d = JSON.parse(pr[k]); (d.team || []).forEach(m => { sc += (m.lv || 1) * 100 + Math.min(90, (m.xp || 0) / 100) + (m.shiny ? 25 : 0); }); } catch (e) {} }); return sc; };
-        const staleTeam352 = _teamAt352(body.save) < _teamAt352(user.save)
-          || (_teamAt352(body.save) === _teamAt352(user.save) && _teamScore367(body.save) < _teamScore367(user.save)); // v367 empate de relogio: equipe/niveis velhos nao sobrescrevem os novos
+        const _incComp368 = _teamCompAt368(body.save), _stoComp368 = _teamCompAt368(user.save);
+        const staleTeam352 = (_incComp368 || _stoComp368)
+          ? (_incComp368 < _stoComp368 || (_incComp368 === _stoComp368 && _teamScore367(body.save) < _teamScore367(user.save)))
+          : (_teamScore367(body.save) < _teamScore367(user.save)); // v368 legado: equipe mais forte vence; troca intencional carimbada mais nova vence mesmo mais fraca
         if (!sameProgress && (staleBase || muchWeaker || losesMons || staleTeam352)) {
           return sendJson(res, 409, { ok: false, code: 'cloud_newer',
             error: 'A nuvem tem um save mais novo. Mesclando os aparelhos, nada se perde.',
